@@ -68,46 +68,57 @@ const SingleBlock = ({ blog, suggestedBlogs }) => {
 export default SingleBlock;
 
 export async function getStaticPaths() {
-  const res = await fetch(
-    `${BASE_URL_API}blogs/all/travel?type=blog&status=Published`,
-    {
-      cache: "force-cache",
-    },
-  );
-  const posts = await res.json();
-
-  const paths = posts?.blogs?.map((post) => ({
-    params: { id: post.uid },
-  }));
-
+  // Don't pre-render blogs at build time. If the API is slow or asleep during
+  // a deploy, every blog would be baked in as a 404 until the next deploy.
+  // Pages are rendered on first visit instead and then cached (ISR).
   return {
-    paths: paths,
-    fallback: true,
+    paths: [],
+    fallback: "blocking",
   };
 }
 
 export async function getStaticProps({ params }) {
   const slug = params.id;
 
+  let blog = null;
   try {
-    const [blogRes, suggestedRes] = await Promise.all([
-      axios.get(`${BASE_URL_API}blogs/${slug}/travel`),
-      axios.get(
-        `${BASE_URL_API}blogs/all/travel?type=blog&status=Published&page=1&limit=4`,
-      ),
-    ]);
-
-    return {
-      props: {
-        blog: blogRes?.data?.blog,
-        suggestedBlogs: suggestedRes?.data?.blogs || [],
-      },
-      revalidate: 1800,
-    };
+    const blogRes = await axios.get(`${BASE_URL_API}blogs/${slug}/travel`, {
+      timeout: 20000,
+    });
+    blog = blogRes?.data?.blog || null;
   } catch (error) {
-    console.error("Error in getServerSideProps:", error.message);
-    return {
-      notFound: true,
-    };
+    // Only a real "not found" from the API should become a 404 page.
+    if (error?.response?.status === 404) {
+      return { notFound: true, revalidate: 300 };
+    }
+    // Any other failure (timeout, 5xx, network) must not be cached as a 404.
+    // Throwing keeps serving the last good version of the page and retries
+    // on the next request.
+    console.error("Blog API error for", slug, error.message);
+    throw new Error(`Failed to load blog "${slug}": ${error.message}`);
   }
+
+  if (!blog) {
+    return { notFound: true, revalidate: 300 };
+  }
+
+  let suggestedBlogs = [];
+  try {
+    const suggestedRes = await axios.get(
+      `${BASE_URL_API}blogs/all/travel?type=blog&status=Published&page=1&limit=4`,
+      { timeout: 20000 },
+    );
+    suggestedBlogs = suggestedRes?.data?.blogs || [];
+  } catch (error) {
+    // Suggested blogs are optional; never 404 the page because of them.
+    console.error("Suggested blogs API error:", error.message);
+  }
+
+  return {
+    props: {
+      blog,
+      suggestedBlogs,
+    },
+    revalidate: 1800,
+  };
 }
